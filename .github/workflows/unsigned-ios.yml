@@ -29,11 +29,11 @@ env:
   REQUESTED_BUILD_NUMBER: ${{ github.event.inputs.build_number || '' }}
 
 jobs:
-  tests:
-    name: Protocol and audio tests
-    # macos-15 为 arm64 镜像，仍默认安装 Xcode 16.4；避免依赖已进入弃用周期的 Intel 镜像。
-    runs-on: macos-15
-    timeout-minutes: 20
+  # 当前 macOS hosted runner 容量紧张，测试和 IPA 合并到同一台机器，避免第二个 job 长时间拿不到 runner。
+  ios:
+    name: Tests and unsigned iOS IPA
+    runs-on: macos-15-intel
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
         with:
@@ -52,20 +52,6 @@ jobs:
         run: bash Tools/test_audio.sh
       - name: EasyConn H264 protocol and video smoke tests
         run: bash Tools/test_easyconn.sh
-
-  ipa:
-    name: Build unsigned device IPA
-    # 当前 macOS arm64 hosted runner 容量不足（macos-15/macos-26 均偶发 15 分钟未分配）；Intel 镜像基本不受影响，IPA job 使用 macos-15-intel + Xcode 16.4。
-    runs-on: macos-15-intel
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          persist-credentials: false
-      - name: Configure build metadata
-        run: python3 Tools/configure_ci_build.py
-      - name: Validate public source
-        run: python3 Tools/validate_public_source.py
       - name: Toolchain and project
         run: |
           mkdir -p build
