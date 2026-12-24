@@ -32,7 +32,7 @@ jobs:
   # 当前 macOS hosted runner 容量紧张，测试和 IPA 合并到同一台机器，避免第二个 job 长时间拿不到 runner。
   ios:
     name: Tests and unsigned iOS IPA
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
