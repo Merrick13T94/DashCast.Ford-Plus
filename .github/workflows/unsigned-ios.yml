@@ -55,11 +55,9 @@ jobs:
 
   ipa:
     name: Build unsigned device IPA
-    # IPA 构建单独使用 macos-26 + Xcode 26.3，避开 macos-15 池的 runner 排队超时。
-    runs-on: macos-26
+    # 当前 macOS arm64 hosted runner 容量不足（macos-15/macos-26 均偶发 15 分钟未分配）；Intel 镜像基本不受影响，IPA job 使用 macos-15-intel + Xcode 16.4。
+    runs-on: macos-15-intel
     timeout-minutes: 25
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
     steps:
       - uses: actions/checkout@v4
         with:
