@@ -31,7 +31,8 @@ env:
 jobs:
   tests:
     name: Protocol and audio tests
-    runs-on: macos-15-intel
+    # macos-15 为 arm64 镜像，仍默认安装 Xcode 16.4；避免依赖已进入弃用周期的 Intel 镜像。
+    runs-on: macos-15
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -54,7 +55,7 @@ jobs:
 
   ipa:
     name: Build unsigned device IPA
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4

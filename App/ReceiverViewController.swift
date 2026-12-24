@@ -32,6 +32,16 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
     private var placeholderFrame: CMSampleBuffer?
     private var placeholderSize: (width: Int, height: Int)?
     private var instrumentRequest = UUID()
+    private let reconnectPolicy = InstrumentReconnectPolicy.standard
+    private var reconnectAttempts = 0
+    private var reconnectWorkItem: DispatchWorkItem?
+    private var reconnectToken = UUID()
+    private var stableConnectionWorkItem: DispatchWorkItem?
+    private var stableConnectionToken = UUID()
+    private var instrumentConnectedAt: TimeInterval = 0
+    private var wantsInstrumentConnection = false
+    private var recoveringConnection = false
+    private var reconnectStatusMessage: String?
     private var wifiWaiter: InstrumentWiFiWaiter?
     private var waitingForWiFi = false
     private var instrumentDiscovery: InstrumentDiscovery?
@@ -201,10 +211,16 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
             if state == .connected { self.stopInstrumentDiscovery() }
             let wasConnected = self.instrumentState == .connected
             self.instrumentState = state; self.refreshButtons()
-            if state == .disconnected { self.stopCarPlayAfterInstrumentDisconnect(wasConnected: wasConnected) }
-            if state == .connected, !wasConnected, self.settings.autoStartCarPlay, !self.running {
-                self.log("仪表连接成功，按设置自动开启 CarPlay。")
-                self.startCarPlay()
+            if state == .disconnected {
+                self.stopCarPlayAfterInstrumentDisconnect(wasConnected: wasConnected)
+                self.instrumentDidDisconnect(wasConnected: wasConnected)
+            }
+            if state == .connected {
+                self.instrumentDidConnect()
+                if !wasConnected, self.settings.autoStartCarPlay, !self.running {
+                    self.log("仪表连接成功，按设置自动开启 CarPlay。")
+                    self.startCarPlay()
+                }
             }
         }
     }
@@ -223,9 +239,10 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
         dashboard.start.configuration?.baseForegroundColor = running ? .systemRed : (identity != nil ? normalColor : .secondaryLabel)
         dashboard.start.isEnabled = true
         dashboard.instrument.configuration?.title = instrumentState == .connected ? "断开车机"
-            : instrumentState == .connecting ? (waitingForWiFi ? "等待 Wi-Fi · 取消" : discoveringInstrument && !tryingDiscoveredEndpoint ? "发现车机 · 取消" : "连接中 · 取消") : "连接车机"
+            : instrumentState == .connecting ? (waitingForWiFi ? "等待 Wi-Fi · 取消" : discoveringInstrument && !tryingDiscoveredEndpoint ? "发现车机 · 取消" : "连接中 · 取消")
+            : reconnectWorkItem == nil ? "连接车机" : "取消自动重连"
         dashboard.instrument.configuration?.baseForegroundColor = instrumentState == .connected ? .systemRed
-            : instrumentState == .connecting ? .systemBlue : normalColor
+            : instrumentState == .connecting ? .systemBlue : (reconnectWorkItem == nil ? normalColor : .systemBlue)
         dashboard.scan.isEnabled = instrumentState == .disconnected
         let pipOpen = pictureInPicture.isActive || pictureInPicture.isStarting
         dashboard.expand.isHidden = !(running && displayedVideo)
@@ -249,8 +266,13 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
                 : "正在协商车机投屏通道…"
             headUnitColor = .systemBlue
         case .disconnected:
-            headUnitText = headUnitStatusMessage == "连接异常" ? "连接异常（可查看 Logs）" : "未连接"
-            headUnitColor = headUnitStatusMessage == "连接异常" ? .systemOrange : .systemGray3
+            if let reconnectStatusMessage {
+                headUnitText = reconnectStatusMessage
+                headUnitColor = .systemOrange
+            } else {
+                headUnitText = headUnitStatusMessage == "连接异常" ? "连接异常（可查看 Logs）" : "未连接"
+                headUnitColor = headUnitStatusMessage == "连接异常" ? .systemOrange : .systemGray3
+            }
         }
 
         let carPlayText: String
@@ -294,11 +316,23 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
 
         let hint: String
         if running && displayedVideo {
-            hint = instrumentState == .connected
-                ? "本机 CarPlay 画面已同步推送至车机（\(sizeText)），点击上方画面可横屏全屏操作。"
-                : "本机 CarPlay 画面已就绪（\(sizeText)），点击「连接车机」即可推送到车机大屏。"
+            if instrumentState == .connected {
+                hint = "本机 CarPlay 画面已同步推送至车机（\(sizeText)），点击上方画面可横屏全屏操作。"
+            } else if recoveringConnection, let reconnectStatusMessage {
+                hint = "仪表连接中断，正在自动恢复：\(reconnectStatusMessage)（本机 CarPlay 画面保持就绪）"
+            } else {
+                hint = "本机 CarPlay 画面已就绪（\(sizeText)），点击「连接车机」即可推送到车机大屏。"
+            }
         } else if running {
-            hint = carPlayStageMessage.isEmpty ? "正在建立本机 CarPlay 会话，请保持手机已连接 Wi-Fi…" : carPlayStageMessage
+            if recoveringConnection, let reconnectStatusMessage {
+                hint = "仪表连接中断，正在自动恢复：\(reconnectStatusMessage)"
+            } else {
+                hint = carPlayStageMessage.isEmpty ? "正在建立本机 CarPlay 会话，请保持手机已连接 Wi-Fi…" : carPlayStageMessage
+            }
+        } else if instrumentState == .disconnected, recoveringConnection, let reconnectStatusMessage {
+            hint = "仪表连接中断，正在自动恢复：\(reconnectStatusMessage)"
+        } else if instrumentState == .disconnected, let reconnectStatusMessage {
+            hint = "自动重连失败；请检查车机亿连或点击「连接车机」手动重试。"
         } else if !carPlayStageMessage.isEmpty {
             hint = carPlayStageMessage
         } else if let identityError {
@@ -433,7 +467,7 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
         refreshButtons(); log("CarPlay 已停止：\(reason)")
     }
     @objc private func toggleInstrument() {
-        if instrumentState != .disconnected {
+        if instrumentState != .disconnected || reconnectWorkItem != nil {
             cancelInstrumentConnection(); return
         }
         if settings.canConnect { joinAndConnect(settings) } else { presentForm(.connect) }
@@ -547,8 +581,17 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
         }
         present(CarPlayNavigationController(rootViewController: scanner), animated: true)
     }
-    private func joinAndConnect(_ value: InstrumentSettings) {
+    private func joinAndConnect(_ value: InstrumentSettings, automaticReconnect: Bool = false) {
         guard instrumentState == .disconnected else { return }
+        if !automaticReconnect {
+            reconnectWorkItem?.cancel(); reconnectWorkItem = nil
+            reconnectToken = UUID()
+            reconnectAttempts = 0
+            recoveringConnection = false
+            reconnectStatusMessage = nil
+            cancelStableConnectionCheck()
+        }
+        wantsInstrumentConnection = true
         let request = UUID(); instrumentRequest = request
         wifiWaiter?.cancel(); wifiWaiter = nil
         stopInstrumentDiscovery()
@@ -572,6 +615,7 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
                 } else {
                     self.instrumentState = .disconnected; self.refreshButtons()
                     self.log("等待 Wi-Fi 网络就绪超时；未发送仪表连接邀请，请确认网络后重试。")
+                    self.scheduleAutoReconnectIfNeeded()
                 }
             }
         }
@@ -585,6 +629,14 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
     /// 同时取消网络等待与后续编码/连接回调，避免取消后被旧请求再次连上。
     private func cancelInstrumentConnection() {
         let wasConnected = instrumentState == .connected
+        wantsInstrumentConnection = false
+        recoveringConnection = false
+        reconnectAttempts = 0
+        reconnectStatusMessage = nil
+        instrumentConnectedAt = 0
+        reconnectWorkItem?.cancel(); reconnectWorkItem = nil
+        reconnectToken = UUID()
+        cancelStableConnectionCheck()
         instrumentRequest = UUID(); wifiWaiter?.cancel(); wifiWaiter = nil
         stopInstrumentDiscovery()
         waitingForWiFi = false; instrumentState = .disconnected
@@ -595,6 +647,85 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
     private func stopCarPlayAfterInstrumentDisconnect(wasConnected: Bool) {
         guard wasConnected, settings.autoStopCarPlayOnDisconnect, running else { return }
         stopCarPlay(reason: "仪表已断开，按设置自动停止 CarPlay")
+    }
+    /// 连接建立后启动稳定计时；连续连接达到阈值才重置自动重连计数。
+    private func instrumentDidConnect() {
+        cancelStableConnectionCheck()
+        instrumentConnectedAt = ProcessInfo.processInfo.systemUptime
+        let recovered = recoveringConnection
+        let attempts = reconnectAttempts
+        recoveringConnection = false
+        reconnectStatusMessage = nil
+        if recovered, attempts > 0 { log("自动重连成功：第 \(attempts) 次尝试已恢复仪表连接。") }
+        let policy = reconnectPolicy
+        stableConnectionToken = UUID()
+        let token = stableConnectionToken
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.stableConnectionToken == token, self.instrumentState == .connected else { return }
+            self.stableConnectionWorkItem = nil
+            guard self.reconnectAttempts > 0 else { return }
+            self.reconnectAttempts = 0
+            self.log("仪表连接已稳定 \(Int(policy.stableConnectionDuration)) 秒，自动重连计数已重置。")
+        }
+        stableConnectionWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + policy.stableConnectionDuration, execute: item)
+        refreshButtons()
+    }
+    private func cancelStableConnectionCheck() {
+        stableConnectionWorkItem?.cancel(); stableConnectionWorkItem = nil
+        stableConnectionToken = UUID()
+    }
+    /// 区分用户主动断开与连接成功后的意外断开；首次连接失败不自动重试。
+    private func instrumentDidDisconnect(wasConnected: Bool) {
+        cancelStableConnectionCheck()
+        let duration = instrumentConnectedAt > 0 ? ProcessInfo.processInfo.systemUptime - instrumentConnectedAt : 0
+        instrumentConnectedAt = 0
+        if wasConnected {
+            if wantsInstrumentConnection {
+                log(String(format: "仪表连接中断：本次连接持续 %.1f 秒，准备自动重连。", duration))
+                recoveringConnection = true
+            } else {
+                log(String(format: "仪表连接中断：本次连接持续 %.1f 秒。", duration))
+                return
+            }
+        }
+        guard recoveringConnection else { return }
+        scheduleAutoReconnectIfNeeded()
+    }
+    private func scheduleAutoReconnectIfNeeded() {
+        guard recoveringConnection, wantsInstrumentConnection, instrumentState == .disconnected else { return }
+        scheduleAutoReconnect()
+    }
+    /// 有限次数退避重连；重试期间用户取消或手动重连都会通过请求令牌作废旧任务。
+    private func scheduleAutoReconnect() {
+        guard wantsInstrumentConnection, instrumentState == .disconnected, reconnectWorkItem == nil else { return }
+        let nextAttempt = reconnectAttempts + 1
+        guard let delay = reconnectPolicy.delay(forAttempt: nextAttempt) else {
+            log("自动重连已停止：连续 \(reconnectAttempts) 次未能恢复；请检查车机亿连、Wi-Fi 或手动重试。")
+            recoveringConnection = false
+            wantsInstrumentConnection = false
+            reconnectStatusMessage = "自动重连失败，可手动重试"
+            refreshButtons()
+            return
+        }
+        reconnectStatusMessage = "\(Int(delay)) 秒后进行第 \(nextAttempt)/\(reconnectPolicy.maximumAttempts) 次重连"
+        refreshButtons()
+        log("将在 \(Int(delay)) 秒后进行第 \(nextAttempt)/\(reconnectPolicy.maximumAttempts) 次自动重连。")
+        reconnectToken = UUID()
+        let token = reconnectToken
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, self.reconnectToken == token else { return }
+            self.reconnectWorkItem = nil
+            guard self.wantsInstrumentConnection, self.instrumentState == .disconnected else { return }
+            self.reconnectAttempts = nextAttempt
+            self.recoveringConnection = true
+            self.reconnectStatusMessage = "正在第 \(nextAttempt)/\(self.reconnectPolicy.maximumAttempts) 次自动重连…"
+            self.log("开始第 \(nextAttempt)/\(self.reconnectPolicy.maximumAttempts) 次自动重连。")
+            self.refreshButtons()
+            self.joinAndConnect(self.settings, automaticReconnect: true)
+        }
+        reconnectWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
     }
     private func beginInstrumentDiscovery(_ value: InstrumentSettings, request: UUID) {
         discoveringInstrument = true; discoveryFinished = false; tryingDiscoveredEndpoint = false
@@ -621,6 +752,7 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
         } else if discoveryFinished {
             stopInstrumentDiscovery(); instrumentState = .disconnected; refreshButtons()
             log("仪表发现结束：候选地址均未连接成功，请确认手机已接入仪表 Wi-Fi、本地网络权限已允许，或手动填写仪表 IP。")
+            scheduleAutoReconnectIfNeeded()
         } else {
             instrumentState = .connecting; refreshButtons()
         }
@@ -628,7 +760,10 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
     private func instrumentAttemptFailed() {
         if discoveringInstrument {
             tryingDiscoveredEndpoint = false; tryNextDiscoveredEndpoint()
-        } else { instrumentState = .disconnected; refreshButtons() }
+        } else {
+            instrumentState = .disconnected; refreshButtons()
+            scheduleAutoReconnectIfNeeded()
+        }
     }
     private func stopInstrumentDiscovery() {
         instrumentDiscovery?.cancel(); instrumentDiscovery = nil
@@ -744,7 +879,7 @@ final class ReceiverViewController: UIViewController, DashCastAutomationTarget {
         let age = lastVideoTime == 0 ? -1 : ProcessInfo.processInfo.systemUptime - lastVideoTime
         RuntimeDiagnostics.shared.record(String(format: "运行检查 app=%d PiP=%@ 挂起=%@ 收帧=%llu 视频年龄=%.1fs 热状态=%d",
             UIApplication.shared.applicationState.rawValue, String(pictureInPicture.isActive), String(pictureInPicture.isSuspended), videoCount, age,
-            ProcessInfo.processInfo.thermalState.rawValue) + " " + easyConn.healthSummary() + " " + PlaybackAudioSession.shared.diagnosticSummary() + " " + backgroundExperiment.diagnosticSummary + " " + silentKeepAlive.diagnosticSummary)
+            ProcessInfo.processInfo.thermalState.rawValue) + " " + easyConn.healthSummary() + " " + PlaybackAudioSession.shared.diagnosticSummary() + " " + backgroundExperiment.diagnosticSummary + " " + silentKeepAlive.diagnosticSummary + " 自动重连=\(reconnectAttempts)/\(reconnectPolicy.maximumAttempts) 恢复中=\(recoveringConnection ? 1 : 0)")
     }
     @objc private func audioRouteChanged(_ note: Notification) {
         let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue ?? 0
